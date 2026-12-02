@@ -1,0 +1,1086 @@
+-- TNT Crash Script (Hold Mop 2.5s + Better Tappers + Blue Trackpad | 200 CPS)
+
+if getgenv().TNTCrashCleanup then
+    pcall(getgenv().TNTCrashCleanup)
+end
+
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+
+local events = ReplicatedStorage:FindFirstChild("events")
+local MainKeys = events and events:FindFirstChild("MainKeys")
+local ValueChange = events and events:FindFirstChild("ValueChange")
+local Solo = events and events:FindFirstChild("SoloPlrEvents")
+
+local AnimationSystem
+pcall(function()
+    AnimationSystem = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("AnimationSystem"))
+end)
+
+local Connections = {}
+local function trackConn(conn)
+    if conn then table.insert(Connections, conn) end
+    return conn
+end
+
+local C = {
+    bg       = Color3.fromRGB(15, 40, 75),
+    panel    = Color3.fromRGB(20, 55, 100),
+    btnOff   = Color3.fromRGB(30, 50, 80),
+    btnOn    = Color3.fromRGB(25, 90, 160),
+    accent   = Color3.fromRGB(80, 180, 255),
+    text     = Color3.fromRGB(220, 240, 255),
+    red      = Color3.fromRGB(255, 100, 110),
+    green    = Color3.fromRGB(100, 220, 255),
+}
+
+local HEADLOCK_ANIM = "rbxassetid://140525202625571"
+local MAX_CPS_LIMIT = 200
+
+local masterEnabled = true
+local currentCPS = 200
+local baseTransparency = 0.4
+local timeSinceLastClick = 0
+local isMinimized = false
+local scatterToggle = false
+local scatterRadius = 8
+local linkTappers = false
+
+local autoDragToggle, autoDragConn = false, nil
+local autoEscapeToggle, autoEscapeConn = false, nil
+local autoHeadlockToggle, autoHeadlockConn = false, nil
+local autoStompToggle, autoStompConn = false, nil
+local autoWeightToggle, autoWeightConn = false, nil
+local weightFallDetectorConn = nil
+local isHealing = false
+
+local mopEnabled = false
+local mopThread = nil
+
+local cachedHeadlockTrack, cachedStompTrack = nil, nil
+
+local function forceReleaseR()
+    pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.R, false, game) end)
+end
+
+local function forceHoldR()
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.R, false, game)
+        task.wait()
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.R, false, game)
+    end)
+end
+
+local function stopAllMop()
+    mopEnabled = false
+    if mopThread then pcall(task.cancel, mopThread) mopThread = nil end
+    forceReleaseR()
+end
+
+local function startHoldMop()
+    if mopThread then return end
+    mopThread = task.spawn(function()
+        while mopEnabled do
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not char or not hum or hum.Health <= 0 then
+                forceReleaseR()
+                task.wait(0.3)
+                continue
+            end
+            forceHoldR()
+            local elapsed = 0
+            while mopEnabled and elapsed < 2.5 do
+                local c = LocalPlayer.Character
+                local h = c and c:FindFirstChildOfClass("Humanoid")
+                if not c or not h or h.Health <= 0 then break end
+                pcall(function() VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.R, false, game) end)
+                task.wait(0.1)
+                elapsed += 0.1
+            end
+        end
+        forceReleaseR()
+        mopThread = nil
+    end)
+end
+
+local function playOrLoadAnim(character, cachedTrack, animId, priority)
+    if cachedTrack then
+        local ok = pcall(function() cachedTrack:Play() end)
+        if ok then return end
+    end
+    pcall(function()
+        local hum = character and character:FindFirstChildWhichIsA("Humanoid")
+        if hum then
+            local animator = hum:FindFirstChildOfClass("Animator") or hum
+            local anim = Instance.new("Animation")
+            anim.AnimationId = animId
+            local track = animator:LoadAnimation(anim)
+            track.Priority = priority
+            track.Looped = false
+            track:Play()
+        end
+    end)
+end
+
+local function preloadAnimations(char)
+    cachedHeadlockTrack, cachedStompTrack = nil, nil
+    task.spawn(function()
+        pcall(function()
+            local hum = char:WaitForChild("Humanoid", 5)
+            local animator = hum and (hum:WaitForChild("Animator", 5) or hum)
+            if not animator then return end
+            local function loadTrk(id, priority)
+                local anim = Instance.new("Animation")
+                anim.AnimationId = id
+                local track = animator:LoadAnimation(anim)
+                track.Priority = priority
+                track.Looped = false
+                return track
+            end
+            cachedHeadlockTrack = loadTrk(HEADLOCK_ANIM, Enum.AnimationPriority.Action2)
+            cachedStompTrack = loadTrk("rbxassetid://16069201225", Enum.AnimationPriority.Action2)
+        end)
+    end)
+end
+
+if LocalPlayer.Character then preloadAnimations(LocalPlayer.Character) end
+trackConn(LocalPlayer.CharacterAdded:Connect(function(char)
+    forceReleaseR()
+    preloadAnimations(char)
+end))
+
+-- ===== UI =====
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "TNTCrashScript"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local function MakeDraggable(topBar, frame)
+    local dragging, dragInput, dragStart, startPos
+    topBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    topBar.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+local ToggleButton = Instance.new("TextButton")
+ToggleButton.Size = UDim2.new(0, 42, 0, 42)
+ToggleButton.Position = UDim2.new(0, 15, 0.5, -21)
+ToggleButton.BackgroundColor3 = Color3.fromRGB(30, 100, 180)
+ToggleButton.Text = "TNT"
+ToggleButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleButton.TextSize = 11
+ToggleButton.Font = Enum.Font.GothamBold
+ToggleButton.BorderSizePixel = 0
+ToggleButton.Parent = ScreenGui
+Instance.new("UICorner", ToggleButton).CornerRadius = UDim.new(1, 0)
+local tStroke = Instance.new("UIStroke")
+tStroke.Color = C.accent
+tStroke.Thickness = 1.5
+tStroke.Parent = ToggleButton
+MakeDraggable(ToggleButton, ToggleButton)
+
+local controlHub = Instance.new("Frame")
+controlHub.Size = UDim2.new(0, 165, 0, 100)
+controlHub.Position = UDim2.new(0.5, -82, 0.5, -100)
+controlHub.BackgroundColor3 = C.bg
+controlHub.BackgroundTransparency = 0.05
+controlHub.Active = true
+controlHub.BorderSizePixel = 0
+controlHub.ClipsDescendants = true
+controlHub.Parent = ScreenGui
+Instance.new("UICorner", controlHub).CornerRadius = UDim.new(0, 10)
+local hubStroke = Instance.new("UIStroke")
+hubStroke.Color = C.accent
+hubStroke.Thickness = 1.5
+hubStroke.Parent = controlHub
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(0.72, 0, 0, 26)
+titleLabel.Position = UDim2.new(0.05, 0, 0, 4)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "TNT Crash Script"
+titleLabel.TextColor3 = C.accent
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 12
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Parent = controlHub
+MakeDraggable(titleLabel, controlHub)
+
+local minimizeBtn = Instance.new("TextButton", controlHub)
+minimizeBtn.Size = UDim2.new(0, 22, 0, 22)
+minimizeBtn.Position = UDim2.new(0.82, 0, 0, 5)
+minimizeBtn.BackgroundColor3 = C.panel
+minimizeBtn.Text = "-"
+minimizeBtn.TextColor3 = C.text
+minimizeBtn.Font = Enum.Font.GothamBold
+minimizeBtn.TextSize = 12
+Instance.new("UICorner", minimizeBtn).CornerRadius = UDim.new(0, 5)
+
+ToggleButton.MouseButton1Click:Connect(function()
+    controlHub.Visible = not controlHub.Visible
+end)
+
+local function createHeader(text)
+    local btn = Instance.new("TextButton", controlHub)
+    btn.Size = UDim2.new(0.9, 0, 0, 22)
+    btn.BackgroundColor3 = C.panel
+    btn.Text = text
+    btn.TextColor3 = C.text
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 9
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+    return btn
+end
+
+local combatHeader = createHeader("[ + ] Combat Autos")
+local tapperHeader = createHeader("[ + ] Tapper Hub")
+
+local combatContainer = Instance.new("Frame", controlHub)
+combatContainer.Size = UDim2.new(0.9, 0, 0, 172)
+combatContainer.BackgroundTransparency = 1
+combatContainer.Visible = false
+
+local tapperContainer = Instance.new("Frame", controlHub)
+tapperContainer.Size = UDim2.new(0.9, 0, 0, 115)
+tapperContainer.BackgroundTransparency = 1
+tapperContainer.Visible = false
+
+local function createSubButton(name, yPos, parent)
+    local btn = Instance.new("TextButton", parent)
+    btn.Size = UDim2.new(1, 0, 0, 18)
+    btn.Position = UDim2.new(0, 0, 0, yPos)
+    btn.BackgroundColor3 = C.btnOff
+    btn.Text = name
+    btn.TextColor3 = C.red
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 8
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 4)
+    return btn
+end
+
+local autoDragBtn = createSubButton("AUTO DRAG: OFF", 2, combatContainer)
+local autoEscapeBtn = createSubButton("AUTO ESCAPE: OFF", 23, combatContainer)
+local autoHeadlockBtn = createSubButton("AUTO HEADLOCK: OFF", 44, combatContainer)
+local autoStompBtn = createSubButton("AUTO STOMP: OFF", 65, combatContainer)
+local autoWeightBtn = createSubButton("AUTO WEIGHT: OFF", 86, combatContainer)
+local autoMopBtn = createSubButton("AUTO MOP (HOLD): OFF", 107, combatContainer)
+local followBtn = createSubButton("FOLLOW: OFF", 128, combatContainer)
+
+local manualHealBtn = Instance.new("TextButton", combatContainer)
+manualHealBtn.Size = UDim2.new(1, 0, 0, 18)
+manualHealBtn.Position = UDim2.new(0, 0, 0, 149)
+manualHealBtn.BackgroundColor3 = Color3.fromRGB(25, 70, 130)
+manualHealBtn.Text = "TAP TO HEAL 💙"
+manualHealBtn.TextColor3 = C.accent
+manualHealBtn.Font = Enum.Font.GothamBold
+manualHealBtn.TextSize = 8
+Instance.new("UICorner", manualHealBtn).CornerRadius = UDim.new(0, 4)
+
+local masterButton = Instance.new("TextButton", tapperContainer)
+masterButton.Size = UDim2.new(1, 0, 0, 18)
+masterButton.Position = UDim2.new(0, 0, 0, 2)
+masterButton.BackgroundColor3 = C.btnOn
+masterButton.Text = "MASTER: ON"
+masterButton.TextColor3 = C.green
+masterButton.Font = Enum.Font.GothamBold
+masterButton.TextSize = 8
+Instance.new("UICorner", masterButton).CornerRadius = UDim.new(0, 4)
+
+local transTitle = Instance.new("TextLabel", tapperContainer)
+transTitle.Size = UDim2.new(1, 0, 0, 11)
+transTitle.Position = UDim2.new(0, 0, 0, 23)
+transTitle.BackgroundTransparency = 1
+transTitle.Text = "Alpha: 40%"
+transTitle.TextColor3 = Color3.fromRGB(160, 200, 240)
+transTitle.Font = Enum.Font.GothamBold
+transTitle.TextSize = 7.5
+
+local transBar = Instance.new("TextButton", tapperContainer)
+transBar.Size = UDim2.new(1, 0, 0, 8)
+transBar.Position = UDim2.new(0, 0, 0, 35)
+transBar.BackgroundColor3 = Color3.fromRGB(20, 40, 70)
+transBar.Text = ""
+Instance.new("UICorner", transBar).CornerRadius = UDim.new(0, 3)
+local transFill = Instance.new("Frame", transBar)
+transFill.Size = UDim2.new(0.4, 0, 1, 0)
+transFill.BackgroundColor3 = C.accent
+Instance.new("UICorner", transFill).CornerRadius = UDim.new(0, 3)
+
+local speedTitle = Instance.new("TextLabel", tapperContainer)
+speedTitle.Size = UDim2.new(1, 0, 0, 11)
+speedTitle.Position = UDim2.new(0, 0, 0, 47)
+speedTitle.BackgroundTransparency = 1
+speedTitle.Text = "Speed: 200 CPS"
+speedTitle.TextColor3 = Color3.fromRGB(160, 200, 240)
+speedTitle.Font = Enum.Font.GothamBold
+speedTitle.TextSize = 7.5
+
+local speedBar = Instance.new("TextButton", tapperContainer)
+speedBar.Size = UDim2.new(1, 0, 0, 8)
+speedBar.Position = UDim2.new(0, 0, 0, 59)
+speedBar.BackgroundColor3 = Color3.fromRGB(20, 40, 70)
+speedBar.Text = ""
+Instance.new("UICorner", speedBar).CornerRadius = UDim.new(0, 3)
+local speedFill = Instance.new("Frame", speedBar)
+speedFill.Size = UDim2.new(1, 0, 1, 0)
+speedFill.BackgroundColor3 = C.accent
+Instance.new("UICorner", speedFill).CornerRadius = UDim.new(0, 3)
+
+local maxSpeedBtn = Instance.new("TextButton", tapperContainer)
+maxSpeedBtn.Size = UDim2.new(1, 0, 0, 18)
+maxSpeedBtn.Position = UDim2.new(0, 0, 0, 72)
+maxSpeedBtn.BackgroundColor3 = C.btnOn
+maxSpeedBtn.Text = "MAX CPS: ON"
+maxSpeedBtn.TextColor3 = C.green
+maxSpeedBtn.Font = Enum.Font.GothamBold
+maxSpeedBtn.TextSize = 8
+Instance.new("UICorner", maxSpeedBtn).CornerRadius = UDim.new(0, 4)
+
+local linkBtn = Instance.new("TextButton", tapperContainer)
+linkBtn.Size = UDim2.new(1, 0, 0, 18)
+linkBtn.Position = UDim2.new(0, 0, 0, 93)
+linkBtn.BackgroundColor3 = C.btnOff
+linkBtn.Text = "LINK 1+2: OFF"
+linkBtn.TextColor3 = C.red
+linkBtn.Font = Enum.Font.GothamBold
+linkBtn.TextSize = 8
+Instance.new("UICorner", linkBtn).CornerRadius = UDim.new(0, 4)
+
+local openStates = {combat = false, tapper = false}
+
+local function updateLayout()
+    if isMinimized then
+        combatHeader.Visible = false
+        tapperHeader.Visible = false
+        combatContainer.Visible = false
+        tapperContainer.Visible = false
+        controlHub.Size = UDim2.new(0, 165, 0, 32)
+        return
+    end
+    local yPos = 34
+    combatHeader.Position = UDim2.new(0.05, 0, 0, yPos)
+    combatHeader.Visible = true
+    yPos += 24
+    combatContainer.Visible = openStates.combat
+    if openStates.combat then
+        combatContainer.Position = UDim2.new(0.05, 0, 0, yPos)
+        yPos += combatContainer.Size.Y.Offset + 4
+    end
+    tapperHeader.Position = UDim2.new(0.05, 0, 0, yPos)
+    tapperHeader.Visible = true
+    yPos += 24
+    tapperContainer.Visible = openStates.tapper
+    if openStates.tapper then
+        tapperContainer.Position = UDim2.new(0.05, 0, 0, yPos)
+        yPos += tapperContainer.Size.Y.Offset + 4
+    end
+    controlHub.Size = UDim2.new(0, 165, 0, yPos + 6)
+end
+
+combatHeader.MouseButton1Click:Connect(function()
+    openStates.combat = not openStates.combat
+    combatHeader.Text = openStates.combat and "[ - ] Combat Autos" or "[ + ] Combat Autos"
+    updateLayout()
+end)
+tapperHeader.MouseButton1Click:Connect(function()
+    openStates.tapper = not openStates.tapper
+    tapperHeader.Text = openStates.tapper and "[ - ] Tapper Hub" or "[ + ] Tapper Hub"
+    updateLayout()
+end)
+minimizeBtn.MouseButton1Click:Connect(function()
+    isMinimized = not isMinimized
+    minimizeBtn.Text = isMinimized and "+" or "-"
+    updateLayout()
+end)
+
+local function applyTransparency(btn, transparencyVal)
+    btn.BackgroundTransparency = transparencyVal
+    local alpha = (transparencyVal >= 1) and 1 or 0
+    btn.TextTransparency = alpha
+    local stroke = btn:FindFirstChildOfClass("UIStroke")
+    if stroke then stroke.Transparency = alpha end
+end
+
+local function createTargetCircle(name, defaultPos)
+    local btn = Instance.new("TextButton")
+    btn.Name = name
+    btn.Size = UDim2.new(0, 35, 0, 35)
+    btn.Position = defaultPos
+    btn.BackgroundColor3 = Color3.fromRGB(30, 90, 170)
+    btn.Text = name
+    btn.TextColor3 = Color3.fromRGB(220, 240, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 9
+    btn.Active = true
+    btn.Draggable = true
+    btn.Parent = ScreenGui
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = C.accent
+    stroke.Thickness = 1.5
+    stroke.Transparency = 0.3
+    stroke.Parent = btn
+    applyTransparency(btn, baseTransparency)
+    return btn
+end
+
+local circle1 = createTargetCircle("1", UDim2.new(0.5, -17, 0.42, -17))
+local circle2 = createTargetCircle("2", UDim2.new(0.5, 30, 0.42, -17))
+
+trackConn(RunService.RenderStepped:Connect(function()
+    if linkTappers then
+        circle2.Position = circle1.Position
+        circle2.Size = circle1.Size
+        circle2.Draggable = false
+        circle2.Visible = false
+    else
+        circle2.Draggable = true
+        if not circle2.Visible then circle2.Visible = true end
+    end
+end))
+
+linkBtn.MouseButton1Click:Connect(function()
+    linkTappers = not linkTappers
+    if linkTappers then
+        circle2.Position = circle1.Position
+        circle2.Draggable = false
+        circle2.Visible = false
+        circle1.Text = "1+2"
+        linkBtn.Text = "LINK 1+2: ON (STACK)"
+        linkBtn.TextColor3 = C.green
+        linkBtn.BackgroundColor3 = C.btnOn
+    else
+        circle2.Visible = true
+        circle2.Draggable = true
+        circle2.Position = UDim2.new(
+            circle1.Position.X.Scale,
+            circle1.Position.X.Offset + 40,
+            circle1.Position.Y.Scale,
+            circle1.Position.Y.Offset
+        )
+        circle1.Text = "1"
+        linkBtn.Text = "LINK 1+2: OFF"
+        linkBtn.TextColor3 = C.red
+        linkBtn.BackgroundColor3 = C.btnOff
+    end
+end)
+
+local function updateTransparency(inputX)
+    local absPos = transBar.AbsolutePosition.X
+    local absSize = transBar.AbsoluteSize.X
+    if absSize <= 0 then return end
+    local relativeX = math.clamp((inputX - absPos) / absSize, 0, 1)
+    transFill.Size = UDim2.new(relativeX, 0, 1, 0)
+    baseTransparency = relativeX
+    transTitle.Text = "Alpha: " .. math.floor(baseTransparency * 100) .. "%"
+    if not masterEnabled then
+        applyTransparency(circle1, baseTransparency)
+        applyTransparency(circle2, baseTransparency)
+    end
+end
+
+transBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        updateTransparency(input.Position.X)
+        local moveConn = UserInputService.InputChanged:Connect(function(moveInput)
+            if moveInput.UserInputType == Enum.UserInputType.MouseMovement or moveInput.UserInputType == Enum.UserInputType.Touch then
+                updateTransparency(moveInput.Position.X)
+            end
+        end)
+        local releaseConn
+        releaseConn = UserInputService.InputEnded:Connect(function(endInput)
+            if endInput.UserInputType == Enum.UserInputType.MouseButton1 or endInput.UserInputType == Enum.UserInputType.Touch then
+                if moveConn then moveConn:Disconnect() end
+                if releaseConn then releaseConn:Disconnect() end
+            end
+        end)
+    end
+end)
+
+local isMaxSpeedActive = true
+local function updateSpeed(inputX)
+    isMaxSpeedActive = false
+    maxSpeedBtn.BackgroundColor3 = C.btnOff
+    maxSpeedBtn.Text = "MAX CPS: OFF"
+    maxSpeedBtn.TextColor3 = C.text
+    local absPos = speedBar.AbsolutePosition.X
+    local absSize = speedBar.AbsoluteSize.X
+    if absSize <= 0 then return end
+    local relativeX = math.clamp((inputX - absPos) / absSize, 0, 1)
+    speedFill.Size = UDim2.new(relativeX, 0, 1, 0)
+    currentCPS = math.floor(1 + (relativeX * (MAX_CPS_LIMIT - 1)))
+    speedTitle.Text = "Speed: " .. currentCPS .. " CPS"
+end
+
+speedBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        updateSpeed(input.Position.X)
+        local moveConn = UserInputService.InputChanged:Connect(function(moveInput)
+            if moveInput.UserInputType == Enum.UserInputType.MouseMovement or moveInput.UserInputType == Enum.UserInputType.Touch then
+                updateSpeed(moveInput.Position.X)
+            end
+        end)
+        local releaseConn
+        releaseConn = UserInputService.InputEnded:Connect(function(endInput)
+            if endInput.UserInputType == Enum.UserInputType.MouseButton1 or endInput.UserInputType == Enum.UserInputType.Touch then
+                if moveConn then moveConn:Disconnect() end
+                if releaseConn then releaseConn:Disconnect() end
+            end
+        end)
+    end
+end)
+
+maxSpeedBtn.MouseButton1Click:Connect(function()
+    isMaxSpeedActive = not isMaxSpeedActive
+    if isMaxSpeedActive then
+        currentCPS = MAX_CPS_LIMIT
+        speedTitle.Text = "Speed: " .. MAX_CPS_LIMIT .. " CPS"
+        speedFill.Size = UDim2.new(1, 0, 1, 0)
+        maxSpeedBtn.Text = "MAX CPS: ON"
+        maxSpeedBtn.TextColor3 = C.green
+        maxSpeedBtn.BackgroundColor3 = C.btnOn
+    else
+        currentCPS = 50
+        speedTitle.Text = "Speed: 50 CPS"
+        speedFill.Size = UDim2.new(0.25, 0, 1, 0)
+        maxSpeedBtn.Text = "MAX CPS: OFF"
+        maxSpeedBtn.TextColor3 = C.text
+        maxSpeedBtn.BackgroundColor3 = C.btnOff
+    end
+end)
+
+local function setOn(btn, on, onText, offText)
+    if on then
+        btn.BackgroundColor3 = C.btnOn
+        btn.Text = onText
+        btn.TextColor3 = C.green
+    else
+        btn.BackgroundColor3 = C.btnOff
+        btn.Text = offText
+        btn.TextColor3 = C.red
+    end
+end
+
+autoDragBtn.MouseButton1Click:Connect(function()
+    autoDragToggle = not autoDragToggle
+    setOn(autoDragBtn, autoDragToggle, "AUTO DRAG: ON", "AUTO DRAG: OFF")
+    if autoDragToggle then
+        autoDragConn = task.spawn(function()
+            local dragAnimTimer = 0
+            while autoDragToggle do
+                local character = LocalPlayer.Character
+                if character and character.Parent then
+                    pcall(function()
+                        local isGrabbing = LocalPlayer:GetAttribute("Grabbing") or false
+                        local animName = isGrabbing and "PunchNL" or "PullingHair"
+                        local serverEvent = isGrabbing and "Grab" or "Drag"
+                        dragAnimTimer += 0.2
+                        if dragAnimTimer >= 3 then
+                            dragAnimTimer = 0
+                            if AnimationSystem then pcall(function() AnimationSystem.PlayAnimation(character, animName) end) end
+                        end
+                        if MainKeys then pcall(function() MainKeys:FireServer(serverEvent) end) end
+                    end)
+                end
+                task.wait(0.2)
+            end
+        end)
+    else
+        if autoDragConn then task.cancel(autoDragConn) autoDragConn = nil end
+    end
+end)
+
+autoEscapeBtn.MouseButton1Click:Connect(function()
+    autoEscapeToggle = not autoEscapeToggle
+    setOn(autoEscapeBtn, autoEscapeToggle, "AUTO ESCAPE: ON", "AUTO ESCAPE: OFF")
+    if autoEscapeToggle then
+        autoEscapeConn = task.spawn(function()
+            while autoEscapeToggle do
+                local character = LocalPlayer.Character
+                if character and character.Parent then
+                    pcall(function()
+                        local damages = character:FindFirstChild("Player") and character.Player:FindFirstChild("Damages")
+                        if damages then
+                            local values = damages:FindFirstChild("values")
+                            if values then
+                                local damageTool = values:FindFirstChild("DamageTool")
+                                if damageTool then
+                                    local escaped = damageTool:FindFirstChild("Escaped")
+                                    if escaped and ValueChange then ValueChange:FireServer(escaped, true) end
+                                end
+                            end
+                        end
+                    end)
+                end
+                task.wait(0.25)
+            end
+        end)
+    else
+        if autoEscapeConn then task.cancel(autoEscapeConn) autoEscapeConn = nil end
+    end
+end)
+
+autoHeadlockBtn.MouseButton1Click:Connect(function()
+    autoHeadlockToggle = not autoHeadlockToggle
+    setOn(autoHeadlockBtn, autoHeadlockToggle, "AUTO HEADLOCK: ON", "AUTO HEADLOCK: OFF")
+    if autoHeadlockToggle then
+        autoHeadlockConn = task.spawn(function()
+            while autoHeadlockToggle do
+                local character = LocalPlayer.Character
+                if character and character.Parent then
+                    pcall(function()
+                        playOrLoadAnim(character, cachedHeadlockTrack, HEADLOCK_ANIM, Enum.AnimationPriority.Action2)
+                        if MainKeys then MainKeys:FireServer("DamageTool") end
+                    end)
+                    if mopEnabled then
+                        task.defer(forceHoldR)
+                    end
+                end
+                task.wait(1.5)
+            end
+        end)
+    else
+        if autoHeadlockConn then task.cancel(autoHeadlockConn) autoHeadlockConn = nil end
+    end
+end)
+
+autoStompBtn.MouseButton1Click:Connect(function()
+    autoStompToggle = not autoStompToggle
+    setOn(autoStompBtn, autoStompToggle, "AUTO STOMP: ON", "AUTO STOMP: OFF")
+    if autoStompToggle then
+        autoStompConn = task.spawn(function()
+            while autoStompToggle do
+                local character = LocalPlayer.Character
+                if character and character.Parent then
+                    pcall(function()
+                        playOrLoadAnim(character, cachedStompTrack, "rbxassetid://16069201225", Enum.AnimationPriority.Action2)
+                        if MainKeys then MainKeys:FireServer("Stomp") end
+                    end)
+                end
+                task.wait(1.0)
+            end
+        end)
+    else
+        if autoStompConn then task.cancel(autoStompConn) autoStompConn = nil end
+    end
+end)
+
+local function triggerAutoStompBurst()
+    pcall(function()
+        local character = LocalPlayer.Character
+        if character and character.Parent then
+            playOrLoadAnim(character, cachedStompTrack, "rbxassetid://16069201225", Enum.AnimationPriority.Action2)
+            if MainKeys then MainKeys:FireServer("Stomp") end
+        end
+    end)
+end
+
+autoWeightBtn.MouseButton1Click:Connect(function()
+    autoWeightToggle = not autoWeightToggle
+    setOn(autoWeightBtn, autoWeightToggle, "AUTO WEIGHT: ON", "AUTO WEIGHT: OFF")
+    if autoWeightToggle then
+        autoWeightConn = task.spawn(function()
+            while autoWeightToggle do
+                pcall(function() if MainKeys then MainKeys:FireServer("WeightOn") end end)
+                task.wait(0.3)
+            end
+        end)
+        weightFallDetectorConn = task.spawn(function()
+            local lastTargetState = {}
+            while autoWeightToggle do
+                pcall(function()
+                    local myHRP = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                    if myHRP then
+                        for _, p in ipairs(Players:GetPlayers()) do
+                            if p ~= LocalPlayer and p.Character then
+                                local enemyHRP = p.Character:FindFirstChild("HumanoidRootPart")
+                                local enemyHum = p.Character:FindFirstChildOfClass("Humanoid")
+                                if enemyHRP and enemyHum and enemyHum.Health > 0 then
+                                    local dist = (myHRP.Position - enemyHRP.Position).Magnitude
+                                    if dist <= 7 then
+                                        local isFalling = (enemyHum:GetState() == Enum.HumanoidStateType.FallingDown)
+                                            or (enemyHum:GetState() == Enum.HumanoidStateType.Ragdoll)
+                                            or (p:GetAttribute("Ragdoll") == true)
+                                            or (p:GetAttribute("Downed") == true)
+                                        if isFalling and not lastTargetState[p] then
+                                            lastTargetState[p] = true
+                                            task.spawn(function()
+                                                triggerAutoStompBurst()
+                                                task.wait(1.2)
+                                                lastTargetState[p] = false
+                                            end)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end)
+                task.wait(0.4)
+            end
+        end)
+    else
+        if autoWeightConn then task.cancel(autoWeightConn) autoWeightConn = nil end
+        if weightFallDetectorConn then task.cancel(weightFallDetectorConn) weightFallDetectorConn = nil end
+    end
+end)
+
+autoMopBtn.MouseButton1Click:Connect(function()
+    if mopEnabled then
+        stopAllMop()
+        setOn(autoMopBtn, false, "AUTO MOP (HOLD): ON", "AUTO MOP (HOLD): OFF")
+    else
+        mopEnabled = true
+        setOn(autoMopBtn, true, "AUTO MOP (HOLD): ON", "AUTO MOP (HOLD): OFF")
+        startHoldMop()
+    end
+end)
+
+manualHealBtn.MouseButton1Click:Connect(function()
+    if isHealing then return end
+    isHealing = true
+    pcall(function() if Solo then Solo:FireServer("Health") end end)
+    manualHealBtn.Text = "HEALED! ✨"
+    TweenService:Create(manualHealBtn, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(60, 140, 220)}):Play()
+    task.delay(0.3, function()
+        manualHealBtn.Text = "TAP TO HEAL 💙"
+        TweenService:Create(manualHealBtn, TweenInfo.new(0.25), {BackgroundColor3 = Color3.fromRGB(25, 70, 130)}):Play()
+        isHealing = false
+    end)
+end)
+
+local followEnabled = false
+local lockedTarget = nil
+local followDistance = 2.5
+
+local function isAlive(plr)
+    local char = plr and plr.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    return char and hrp and hum and hum.Health > 0, char, hrp, hum
+end
+
+local function getNearestPlayer()
+    local myAlive, _, myHRP = isAlive(LocalPlayer)
+    if not myAlive then return nil end
+    local closest, shortest = nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local alive, _, hrp = isAlive(plr)
+            if alive then
+                local dist = (myHRP.Position - hrp.Position).Magnitude
+                if dist < shortest then shortest = dist closest = plr end
+            end
+        end
+    end
+    return closest
+end
+
+followBtn.MouseButton1Click:Connect(function()
+    followEnabled = not followEnabled
+    if followEnabled then
+        followBtn.Text = lockedTarget and ("FOLLOW: " .. (lockedTarget.DisplayName or lockedTarget.Name)) or "FOLLOW: NEAREST"
+        followBtn.TextColor3 = C.green
+        followBtn.BackgroundColor3 = C.btnOn
+    else
+        followBtn.Text = "FOLLOW: OFF"
+        followBtn.TextColor3 = C.red
+        followBtn.BackgroundColor3 = C.btnOff
+        lockedTarget = nil
+    end
+end)
+
+trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed or not followEnabled then return end
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        local pos = input.Position
+        local unitRay = Workspace.CurrentCamera:ScreenPointToRay(pos.X, pos.Y)
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = {LocalPlayer.Character}
+        local result = Workspace:Raycast(unitRay.Origin, unitRay.Direction * 250, params)
+        if result and result.Instance then
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= LocalPlayer and plr.Character and result.Instance:IsDescendantOf(plr.Character) then
+                    lockedTarget = plr
+                    followBtn.Text = "FOLLOW: " .. (plr.DisplayName or plr.Name)
+                    break
+                end
+            end
+        end
+    end
+end))
+
+RunService:BindToRenderStep("TNTFollowEngine", Enum.RenderPriority.Character.Value + 6, function()
+    if not followEnabled then return end
+    local myAlive, _, myHRP, myHum = isAlive(LocalPlayer)
+    if not myAlive then return end
+    local target = lockedTarget
+    if not target or not isAlive(target) then
+        target = getNearestPlayer()
+        lockedTarget = nil
+        if followEnabled then followBtn.Text = "FOLLOW: NEAREST" end
+    end
+    if not target then return end
+    local _, _, targetHRP = isAlive(target)
+    if not targetHRP then return end
+    local goalPos = (targetHRP.CFrame * CFrame.new(0, 0, followDistance)).Position
+    local flatDiff = Vector3.new(goalPos.X - myHRP.Position.X, 0, goalPos.Z - myHRP.Position.Z)
+    if flatDiff.Magnitude > 0.6 then myHum:Move(flatDiff.Unit, false) else myHum:Move(Vector3.zero, false) end
+    local lookTarget = Vector3.new(targetHRP.Position.X, myHRP.Position.Y, targetHRP.Position.Z)
+    if (lookTarget - myHRP.Position).Magnitude > 1.5 then
+        myHRP.CFrame = CFrame.new(myHRP.Position, lookTarget)
+    end
+end)
+
+-- ===== Blue Trackpad =====
+local padRadius, knobRadius = 55, 22
+local trackpadBase = Instance.new("Frame")
+trackpadBase.Name = "TNTTrackpad"
+trackpadBase.Size = UDim2.new(0, padRadius * 2, 0, padRadius * 2)
+trackpadBase.Position = UDim2.new(0, 45, 1, -165)
+trackpadBase.BackgroundColor3 = Color3.fromRGB(15, 35, 65)
+trackpadBase.BackgroundTransparency = 0.35
+trackpadBase.Active = true
+trackpadBase.Parent = ScreenGui
+Instance.new("UICorner", trackpadBase).CornerRadius = UDim.new(1, 0)
+local padStroke = Instance.new("UIStroke", trackpadBase)
+padStroke.Color = C.accent
+padStroke.Thickness = 2
+padStroke.Transparency = 0.2
+
+local thumbKnob = Instance.new("Frame", trackpadBase)
+thumbKnob.Size = UDim2.new(0, knobRadius * 2, 0, knobRadius * 2)
+thumbKnob.Position = UDim2.new(0.5, -knobRadius, 0.5, -knobRadius)
+thumbKnob.BackgroundColor3 = Color3.fromRGB(70, 160, 255)
+thumbKnob.BackgroundTransparency = 0.15
+Instance.new("UICorner", thumbKnob).CornerRadius = UDim.new(1, 0)
+
+local padLocked = true
+local lockPadBtn = Instance.new("TextButton", trackpadBase)
+lockPadBtn.Size = UDim2.new(0, 76, 0, 20)
+lockPadBtn.Position = UDim2.new(0.5, -38, 0, -26)
+lockPadBtn.BackgroundColor3 = Color3.fromRGB(20, 50, 95)
+lockPadBtn.Text = "🔒 LOCKED"
+lockPadBtn.TextColor3 = C.accent
+lockPadBtn.Font = Enum.Font.GothamBold
+lockPadBtn.TextSize = 9
+Instance.new("UICorner", lockPadBtn).CornerRadius = UDim.new(0, 6)
+
+lockPadBtn.MouseButton1Click:Connect(function()
+    padLocked = not padLocked
+    lockPadBtn.Text = padLocked and "🔒 LOCKED" or "🔓 DRAG PAD"
+    lockPadBtn.TextColor3 = padLocked and C.accent or Color3.fromRGB(255, 210, 80)
+end)
+
+local padTouchInput, moveVector = nil, Vector3.zero
+local padDraggingMove, padDragStart, padStartPos = false, nil, nil
+
+local function updateTrackpadThumb(inputPos)
+    local center = trackpadBase.AbsolutePosition + (trackpadBase.AbsoluteSize / 2)
+    local offset = Vector2.new(inputPos.X - center.X, inputPos.Y - center.Y)
+    local dist = offset.Magnitude
+    local maxDist = padRadius - 6
+    local clampedOffset = (dist > maxDist) and (offset.Unit * maxDist) or offset
+    thumbKnob.Position = UDim2.new(0.5, clampedOffset.X - knobRadius, 0.5, clampedOffset.Y - knobRadius)
+    local norm = clampedOffset / maxDist
+    moveVector = (norm.Magnitude < 0.08) and Vector3.zero or Vector3.new(norm.X, 0, norm.Y)
+end
+
+trackConn(trackpadBase.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        if not padLocked then
+            padDraggingMove = true
+            padTouchInput = input
+            padDragStart = input.Position
+            padStartPos = trackpadBase.Position
+        elseif not padTouchInput then
+            padTouchInput = input
+            updateTrackpadThumb(input.Position)
+        end
+    end
+end))
+
+trackConn(UserInputService.InputChanged:Connect(function(input)
+    if input == padTouchInput then
+        if padDraggingMove and padDragStart and padStartPos then
+            local delta = input.Position - padDragStart
+            trackpadBase.Position = UDim2.new(padStartPos.X.Scale, padStartPos.X.Offset + delta.X, padStartPos.Y.Scale, padStartPos.Y.Offset + delta.Y)
+        else
+            updateTrackpadThumb(input.Position)
+        end
+    end
+end))
+
+trackConn(UserInputService.InputEnded:Connect(function(input)
+    if input == padTouchInput then
+        padDraggingMove = false
+        padTouchInput = nil
+        moveVector = Vector3.zero
+        thumbKnob.Position = UDim2.new(0.5, -knobRadius, 0.5, -knobRadius)
+    end
+end))
+
+RunService:BindToRenderStep("TNTTrackpadMove", Enum.RenderPriority.Character.Value + 5, function()
+    if moveVector.Magnitude > 0 then
+        local character = LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if humanoid and humanoid.Health > 0 then humanoid:Move(moveVector, true) end
+    end
+end)
+
+-- ===== Better tappers =====
+local function fireGui(obj)
+    local eventsToFire = {
+        "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up",
+        "TouchTap", "TouchTapInWorld", "InputBegan", "InputEnded"
+    }
+    for _, eventName in ipairs(eventsToFire) do
+        pcall(function()
+            if typeof(firesignal) == "function" and obj[eventName] then
+                firesignal(obj[eventName])
+            end
+        end)
+        pcall(function()
+            if typeof(getconnections) == "function" and obj[eventName] then
+                for _, conn in ipairs(getconnections(obj[eventName])) do
+                    pcall(function()
+                        if conn.Fire then conn:Fire()
+                        elseif conn.Function then conn.Function()
+                        end
+                    end)
+                end
+            end
+        end)
+    end
+end
+
+local function processCircle(circleButton)
+    local absolutePos = circleButton.AbsolutePosition
+    local absoluteSize = circleButton.AbsoluteSize
+    local cx = absolutePos.X + absoluteSize.X * 0.5
+    local cy = absolutePos.Y + absoluteSize.Y * 0.5
+
+    local points = {
+        Vector2.new(cx, cy),
+        Vector2.new(cx - 2, cy),
+        Vector2.new(cx + 2, cy),
+        Vector2.new(cx, cy - 2),
+        Vector2.new(cx, cy + 2),
+    }
+    if scatterToggle then
+        for i = 1, #points do
+            points[i] = Vector2.new(
+                points[i].X + math.random(-scatterRadius, scatterRadius),
+                points[i].Y + math.random(-scatterRadius, scatterRadius)
+            )
+        end
+    end
+
+    local hit = {}
+    for _, pt in ipairs(points) do
+        pcall(function()
+            local objects = LocalPlayer.PlayerGui:GetGuiObjectsAtPosition(pt.X, pt.Y)
+            for _, obj in ipairs(objects) do
+                if (obj:IsA("TextButton") or obj:IsA("ImageButton") or obj:IsA("GuiButton"))
+                    and obj ~= circle1 and obj ~= circle2 and obj ~= controlHub
+                    and not hit[obj] then
+                    hit[obj] = true
+                    fireGui(obj)
+                end
+            end
+        end)
+        if VirtualInputManager then
+            pcall(function()
+                VirtualInputManager:SendTouchEvent(0, pt.X, pt.Y, true)
+                VirtualInputManager:SendTouchEvent(0, pt.X, pt.Y, false)
+            end)
+        end
+        if typeof(firetouchtap) == "function" then
+            pcall(function() firetouchtap(pt.X, pt.Y, 0) end)
+        end
+    end
+end
+
+local activeConnection = RunService.RenderStepped:Connect(function(dt)
+    if not masterEnabled then return end
+    timeSinceLastClick = timeSinceLastClick + dt
+    local interval = 1 / math.max(1, currentCPS)
+    if timeSinceLastClick >= interval then
+        timeSinceLastClick = 0
+        if linkTappers then
+            processCircle(circle1)
+        else
+            processCircle(circle1)
+            processCircle(circle2)
+        end
+    end
+end)
+
+masterButton.MouseButton1Click:Connect(function()
+    masterEnabled = not masterEnabled
+    if masterEnabled then
+        masterButton.Text = "MASTER: ON"
+        masterButton.TextColor3 = C.green
+        masterButton.BackgroundColor3 = C.btnOn
+    else
+        masterButton.Text = "MASTER: OFF"
+        masterButton.TextColor3 = C.red
+        masterButton.BackgroundColor3 = Color3.fromRGB(50, 40, 60)
+    end
+    applyTransparency(circle1, baseTransparency)
+    applyTransparency(circle2, baseTransparency)
+end)
+
+getgenv().TNTCrashCleanup = function()
+    masterEnabled = false
+    linkTappers = false
+    autoDragToggle = false
+    autoEscapeToggle = false
+    autoHeadlockToggle = false
+    autoStompToggle = false
+    autoWeightToggle = false
+    followEnabled = false
+    lockedTarget = nil
+    stopAllMop()
+    pcall(function() RunService:UnbindFromRenderStep("TNTFollowEngine") end)
+    pcall(function() RunService:UnbindFromRenderStep("TNTTrackpadMove") end)
+    if activeConnection then activeConnection:Disconnect() end
+    for _, conn in ipairs(Connections) do pcall(function() conn:Disconnect() end) end
+    table.clear(Connections)
+    if autoDragConn then task.cancel(autoDragConn) end
+    if autoEscapeConn then task.cancel(autoEscapeConn) end
+    if autoHeadlockConn then task.cancel(autoHeadlockConn) end
+    if autoStompConn then task.cancel(autoStompConn) end
+    if autoWeightConn then task.cancel(autoWeightConn) end
+    if weightFallDetectorConn then task.cancel(weightFallDetectorConn) end
+    if ScreenGui then ScreenGui:Destroy() end
+end
+
+updateLayout()
